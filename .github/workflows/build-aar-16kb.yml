@@ -20,34 +20,23 @@ jobs:
         with:
           packages: "platform-tools"
 
-      - name: Patch 16KB linker flags
+      - name: Force 16KB alignment in CMakeLists.txt
         working-directory: examples/whisper.android
         run: |
           python3 - <<'EOF'
           from pathlib import Path
-          import re
 
-          gradle_file = Path("lib/build.gradle")
-          text = gradle_file.read_text()
-
-          flag_arg = 'arguments "-DCMAKE_SHARED_LINKER_FLAGS=-Wl,-z,max-page-size=16384"'
-          if flag_arg not in text:
-              if 'cmake {' in text:
-                  text = re.sub(r'(cmake\s*\{)', r'\1\n                ' + flag_arg, text, count=1)
-              else:
-                  text = re.sub(
-                      r'(defaultConfig\s*\{)',
-                      r'\1\n        externalNativeBuild {\n            cmake {\n                ' + flag_arg + r'\n            }\n        }',
-                      text,
-                      count=1
-                  )
-
-          gradle_file.write_text(text)
+          root = Path(".")
+          for cmake in root.rglob("CMakeLists.txt"):
+              content = cmake.read_text(errors="ignore")
+              if "project(" in content.lower() and "max-page-size=16384" not in content:
+                  snippet = '\nset(CMAKE_SHARED_LINKER_FLAGS "${CMAKE_SHARED_LINKER_FLAGS} -Wl,-z,max-page-size=16384 -Wl,-z,common-page-size=16384")\n'
+                  cmake.write_text(content + snippet)
           EOF
 
       - name: Build AAR
         working-directory: examples/whisper.android
-        run: chmod +x gradlew && ./gradlew :lib:assembleRelease
+        run: chmod +x gradlew && ./gradlew :lib:clean :lib:assembleRelease
 
       - uses: actions/upload-artifact@v4
         with:
