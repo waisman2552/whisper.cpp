@@ -1,4 +1,4 @@
-name: Build Android AAR
+name: Build Android AAR 4kb
 
 on:
   workflow_dispatch:
