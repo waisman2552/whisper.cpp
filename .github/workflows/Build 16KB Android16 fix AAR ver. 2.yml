@@ -1,0 +1,357 @@
+
+name: Build 16KB Android AAR
+
+on:
+  push:
+    branches: ["**"]
+  pull_request:
+    branches: ["**"]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          submodules: recursive
+
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - uses: android-actions/setup-android@v4
+        with:
+          packages: "platform-tools"
+
+      - name: Ensure NDK 29 is installed
+        run: |
+          yes | sdkmanager --licenses >/dev/null 2>&1 || true
+          sdkmanager "ndk;29.0.14206865"
+
+          NDK_DIR="/usr/local/lib/android/sdk/ndk/29.0.14206865"
+
+          test -d "$NDK_DIR"
+
+          echo "ANDROID_NDK_HOME=$NDK_DIR" >> "$GITHUB_ENV"
+          echo "ANDROID_NDK_ROOT=$NDK_DIR" >> "$GITHUB_ENV"
+
+      - name: Configure 16KB and noexecstack flags
+        working-directory: examples/whisper.android
+        run: |
+          python3 - <<'EOF'
+          from pathlib import Path
+          import os
+          import re
+
+          ndk_dir = os.environ["ANDROID_NDK_HOME"]
+          ndk_ver = os.path.basename(ndk_dir)
+
+          gradle_file = Path("lib/build.gradle")
+          text = gradle_file.read_text()
+
+          linker_flags = "-Wl,-z,max-page-size=16384 -Wl,-z,noexecstack"
+          asm_flags = "-Wa,--noexecstack"
+
+          args_block = (
+              'arguments "-DANDROID_SUPPORT_FLEXIBLE_PAGE_SIZES=ON", '
+              f'"-DCMAKE_ASM_FLAGS={asm_flags}", '
+              f'"-DCMAKE_C_FLAGS={asm_flags}", '
+              f'"-DCMAKE_CXX_FLAGS={asm_flags}", '
+              f'"-DCMAKE_SHARED_LINKER_FLAGS={linker_flags}", '
+              f'"-DCMAKE_MODULE_LINKER_FLAGS={linker_flags}"'
+          )
+
+          if "noexecstack" not in text:
+              if re.search(r'externalNativeBuild\s*\{[^}]*cmake\s*\{', text, re.S):
+                  text = re.sub(
+                      r'(cmake\s*\{)',
+                      r'\1\n                ' + args_block,
+                      text,
+                      count=1
+                  )
+              else:
+                  text = re.sub(
+                      r'(defaultConfig\s*\{)',
+                      r'\1\n        externalNativeBuild {\n            cmake {\n                ' + args_block + r'\n            }\n        }',
+                      text,
+                      count=1
+                  )
+
+          if not re.search(r'\n\s*ndkVersion\b', text):
+              text = re.sub(
+                  r'(android\s*\{)',
+                  rf'\1\n    ndkVersion "{ndk_ver}"',
+                  text,
+                  count=1
+              )
+
+          gradle_file.write_text(text)
+          print(f"Configured NDK {ndk_ver}")
+          EOF
+
+      - name: Build AAR
+        working-directory: examples/whisper.android
+        run: |
+          chmod +x gradlew
+          ./gradlew :lib:clean :lib:assembleRelease
+
+      - name: Fix libraries and remove executable GNU_STACK
+        working-directory: examples/whisper.android
+        run: |
+          set -euo pipefail
+
+          AAR=$(find lib/build/outputs/aar -name "*.aar" | sort | head -n 1)
+          NDK_DIR="$ANDROID_NDK_HOME"
+
+          READELF=$(find "$NDK_DIR" -name "llvm-readelf" -print 2>/dev/null | sort -V | tail -n 1)
+
+          echo "AAR: $AAR"
+          echo "NDK: $NDK_DIR"
+          echo "READELF: $READELF"
+
+          test -n "$AAR"
+          test -f "$AAR"
+          test -d "$NDK_DIR"
+
+          if [ -z "$READELF" ] || [ ! -x "$READELF" ]; then
+            echo "ERROR: llvm-readelf not found or not executable"
+            find "$NDK_DIR" -name "*readelf*" -print
+            exit 1
+          fi
+
+          NEW_OMP_ARM64=$(find "$NDK_DIR/toolchains/llvm/prebuilt" -path "*/aarch64/libomp.so" -print 2>/dev/null | sort -V | tail -n 1)
+
+          NEW_OMP_X86_64=$(find "$NDK_DIR/toolchains/llvm/prebuilt" -path "*/x86_64/libomp.so" -print 2>/dev/null | sort -V | tail -n 1)
+
+          rm -rf /tmp/aar_fix /tmp/fixed.aar
+          mkdir -p /tmp/aar_fix
+
+          unzip -q "$AAR" -d /tmp/aar_fix
+
+          if [ -n "$NEW_OMP_ARM64" ] && [ -f "$NEW_OMP_ARM64" ]; then
+            find /tmp/aar_fix -path "*/arm64-v8a/libomp.so" -type f \
+              -exec cp -f "$NEW_OMP_ARM64" {} \;
+          fi
+
+          if [ -n "$NEW_OMP_X86_64" ] && [ -f "$NEW_OMP_X86_64" ]; then
+            find /tmp/aar_fix -path "*/x86_64/libomp.so" -type f \
+              -exec cp -f "$NEW_OMP_X86_64" {} \;
+          fi
+
+          echo "--- Before patch ---"
+
+          find /tmp/aar_fix -name "*.so" -print0 |
+          while IFS= read -r -d '' so; do
+            echo "=== $so ==="
+            "$READELF" -l "$so" | grep -E "LOAD|GNU_STACK" || true
+          done
+
+          python3 - <<'EOF'
+          import struct
+          from pathlib import Path
+
+          PT_GNU_STACK = 0x6474e551
+          PF_X = 0x1
+
+          for so_path in sorted(Path("/tmp/aar_fix").rglob("*.so")):
+              data = bytearray(so_path.read_bytes())
+
+              if len(data) < 64 or data[:4] != b"\x7fELF":
+                  print(f"SKIPPED (not ELF): {so_path}")
+                  continue
+
+              elf_class = data[4]
+              endian = data[5]
+
+              if elf_class != 2 or endian != 1:
+                  print(f"SKIPPED (not ELF64 little-endian): {so_path}")
+                  continue
+
+              e_phoff = struct.unpack_from("<Q", data, 32)[0]
+              e_phentsize = struct.unpack_from("<H", data, 54)[0]
+              e_phnum = struct.unpack_from("<H", data, 56)[0]
+
+              if e_phentsize < 56 or e_phoff + e_phentsize * e_phnum > len(data):
+                  raise RuntimeError(f"Invalid ELF headers: {so_path}")
+
+              changed = False
+
+              for i in range(e_phnum):
+                  off = e_phoff + i * e_phentsize
+
+                  p_type, p_flags = struct.unpack_from("<II", data, off)
+
+                  if p_type == PT_GNU_STACK:
+                      print(f"\n{so_path}")
+                      print(f"GNU_STACK before: 0x{p_flags:x}")
+
+                      if p_flags & PF_X:
+                          new_flags = p_flags & ~PF_X
+                          struct.pack_into("<I", data, off + 4, new_flags)
+                          changed = True
+                          print("Removed executable stack flag")
+
+                      else:
+                          print("Stack already non-executable")
+
+                      print(
+                          "GNU_STACK after: "
+                          f"0x{struct.unpack_from('<I', data, off + 4)[0]:x}"
+                      )
+
+              if changed:
+                  so_path.write_bytes(data)
+                  print("PATCH SAVED")
+
+          EOF
+
+          echo "--- After patch ---"
+
+          find /tmp/aar_fix -name "*.so" -print0 |
+          while IFS= read -r -d '' so; do
+            echo "=== $so ==="
+            "$READELF" -l "$so" | grep -E "LOAD|GNU_STACK" || true
+          done
+
+          (cd /tmp/aar_fix && zip -qr /tmp/fixed.aar .)
+
+          mv /tmp/fixed.aar "$AAR"
+
+          echo "AAR patched successfully: $AAR"
+
+      - name: Verify 16KB alignment and GNU_STACK
+        working-directory: examples/whisper.android
+        run: |
+          set -euo pipefail
+
+          AAR=$(find lib/build/outputs/aar -name "*.aar" | sort | head -n 1)
+
+          test -n "$AAR"
+          test -f "$AAR"
+
+          echo "Verifying: $AAR"
+
+          rm -rf /tmp/aar_check
+          mkdir -p /tmp/aar_check
+
+          unzip -q "$AAR" -d /tmp/aar_check
+
+          READELF=$(find "$ANDROID_NDK_HOME" -name "llvm-readelf" -print 2>/dev/null | sort -V | tail -n 1)
+
+          test -n "$READELF"
+          test -x "$READELF"
+
+          python3 - <<'EOF'
+          import re
+          import subprocess
+          import sys
+          from pathlib import Path
+
+          root = Path("/tmp/aar_check")
+
+          libraries = sorted(
+              p for p in root.rglob("*.so")
+              if p.is_file() and (
+                  "arm64-v8a" in p.parts or
+                  "x86_64" in p.parts
+              )
+          )
+
+          if not libraries:
+              print("ERROR: No 64-bit libraries found")
+              sys.exit(1)
+
+          failed = False
+          readelf = sys.argv[1] if len(sys.argv) > 1 else None
+
+          for so in libraries:
+              print(f"\n=== {so} ===")
+
+              result = subprocess.run(
+                  [readelf, "-l", str(so)],
+                  capture_output=True,
+                  text=True
+              )
+
+              if result.returncode != 0:
+                  print(result.stderr)
+                  failed = True
+                  continue
+
+              output = result.stdout
+              print(output)
+
+              loads = re.findall(
+                  r"^\s*LOAD\s+\S+\s+\S+\s+\S+\s+\S+\s+\S+\s+(\S+)",
+                  output,
+                  re.MULTILINE
+              )
+
+              if not loads:
+                  print("ERROR: No LOAD segments found")
+                  failed = True
+              else:
+                  for alignment in loads:
+                      try:
+                          value = int(alignment, 0)
+                      except ValueError:
+                          print(f"ERROR: Cannot parse alignment: {alignment}")
+                          failed = True
+                          continue
+
+                      if value < 16384 or value % 16384 != 0:
+                          print(f"ERROR: Invalid 16KB alignment: {alignment}")
+                          failed = True
+
+              stack_lines = [
+                  line for line in output.splitlines()
+                  if "GNU_STACK" in line
+              ]
+
+              if not stack_lines:
+                  print("ERROR: GNU_STACK segment missing; verify separately")
+                  failed = True
+              else:
+                  for line in stack_lines:
+                      parts = line.split()
+
+                      if len(parts) < 2:
+                          failed = True
+                          continue
+
+                      flags = parts[6] if len(parts) > 6 else ""
+
+                      if "E" in flags:
+                          print("ERROR: Executable GNU_STACK detected")
+                          failed = True
+                      else:
+                          print("GNU_STACK is non-executable")
+
+          if failed:
+              print("\nAAR VERIFICATION FAILED")
+              sys.exit(1)
+
+          print("\nAAR VERIFICATION PASSED")
+          EOF
+          "$READELF"
+
+      - name: Locate built AAR
+        working-directory: examples/whisper.android
+        run: |
+          ls -lh lib/build/outputs/aar/
+
+          AAR_PATH=$(find "$(pwd)/lib/build/outputs/aar" -name "*.aar" | head -n 1)
+
+          test -n "$AAR_PATH"
+
+          echo "AAR_PATH=$AAR_PATH" >> "$GITHUB_ENV"
+
+      - name: Upload whisper-android-aar
+        uses: actions/upload-artifact@v4
+        with:
+          name: whisper-android-aar
+          path: ${{ env.AAR_PATH }}
+          if-no-files-found: error
