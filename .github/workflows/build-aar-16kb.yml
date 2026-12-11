@@ -1,4 +1,4 @@
-name: Build Android AAR
+name: Build 16KB Android AAR
 
 on:
   workflow_dispatch:
@@ -20,6 +20,14 @@ jobs:
         with:
           packages: "platform-tools"
 
+      - name: Ensure NDK 28+ is installed for 16KB libraries
+        run: |
+          NDK_DIR=$(find /usr/local/lib/android/sdk/ndk -maxdepth 1 -name "28.*" -o -name "29.*" 2>/dev/null | sort -V | tail -n 1)
+          if [ -z "$NDK_DIR" ]; then
+            yes | sdkmanager --licenses >/dev/null 2>&1 || true
+            sdkmanager "ndk;28.1.13356709"
+          fi
+
       - name: Pass 16KB linker flags to all CMake targets
         working-directory: examples/whisper.android
         run: |
@@ -30,7 +38,7 @@ jobs:
           gradle_file = Path("lib/build.gradle")
           text = gradle_file.read_text()
 
-          args_block = '''arguments "-DCMAKE_SHARED_LINKER_FLAGS=-Wl,-z,max-page-size=16384", "-DCMAKE_MODULE_LINKER_FLAGS=-Wl,-z,max-page-size=16384"'''
+          args_block = 'arguments "-DCMAKE_SHARED_LINKER_FLAGS=-Wl,-z,max-page-size=16384", "-DCMAKE_MODULE_LINKER_FLAGS=-Wl,-z,max-page-size=16384"'
 
           if "max-page-size=16384" not in text:
               if re.search(r'externalNativeBuild\s*\{[^}]*cmake\s*\{', text, re.S):
@@ -49,41 +57,66 @@ jobs:
                   )
 
           gradle_file.write_text(text)
-          print(text)
           EOF
 
       - name: Build AAR
         working-directory: examples/whisper.android
         run: chmod +x gradlew && ./gradlew :lib:clean :lib:assembleRelease
 
-      - name: Replace libomp.so with 16KB NDK copy if available & repackage AAR
+      - name: Replace libomp.so (arm64-v8a & x86_64) with 16KB NDK copy
         working-directory: examples/whisper.android
         run: |
           AAR=$(find lib/build/outputs/aar -name "*.aar" | head -n 1)
-          NEW_OMP=$(find /usr/local/lib/android/sdk/ndk -path "*/28.*" -path "*/aarch64/libomp.so" -o -path "*/29.*" -path "*/aarch64/libomp.so" 2>/dev/null | sort -V | tail -n 1)
-          echo "AAR: $AAR"
-          echo "NEW_OMP: $NEW_OMP"
+          NDK_DIR=$(find /usr/local/lib/android/sdk/ndk -maxdepth 1 -name "28.*" -o -name "29.*" 2>/dev/null | sort -V | tail -n 1)
 
-          if [ -n "$NEW_OMP" ] && [ -n "$AAR" ]; then
-            rm -rf /tmp/aar_fix && mkdir -p /tmp/aar_fix
-            unzip -q "$AAR" -d /tmp/aar_fix
+          test -n "$AAR"
+          test -n "$NDK_DIR"
+
+          NEW_OMP_ARM64=$(find "$NDK_DIR" -path "*/aarch64/libomp.so" | head -n 1)
+          NEW_OMP_X86_64=$(find "$NDK_DIR" -path "*/x86_64/libomp.so" | head -n 1)
+
+          rm -rf /tmp/aar_fix && mkdir -p /tmp/aar_fix
+          unzip -q "$AAR" -d /tmp/aar_fix
+
+          if [ -n "$NEW_OMP_ARM64" ]; then
             for omp in $(find /tmp/aar_fix -path "*/arm64-v8a/libomp.so"); do
-              cp -f "$NEW_OMP" "$omp"
+              cp -f "$NEW_OMP_ARM64" "$omp"
             done
-            (cd /tmp/aar_fix && zip -qr "$(pwd)/../fixed.aar" .)
-            mv /tmp/aar_fix/../fixed.aar "$AAR"
           fi
 
-      - name: Check .so alignment inside AAR
+          if [ -n "$NEW_OMP_X86_64" ]; then
+            for omp in $(find /tmp/aar_fix -path "*/x86_64/libomp.so"); do
+              cp -f "$NEW_OMP_X86_64" "$omp"
+            done
+          fi
+
+          rm -f "$AAR"
+          (cd /tmp/aar_fix && zip -qr "$(pwd)/../fixed.aar" .)
+          mv /tmp/aar_fix/../fixed.aar "$AAR"
+
+      - name: Verify all 64-bit .so files are 16KB aligned
         working-directory: examples/whisper.android
         run: |
           rm -rf /tmp/aar_check && mkdir -p /tmp/aar_check
           unzip -q lib/build/outputs/aar/*.aar -d /tmp/aar_check
           READELF=$(find /usr/local/lib/android/sdk/ndk -name "llvm-readelf" 2>/dev/null | sort -V | tail -n 1)
-          for so in $(find /tmp/aar_check -path "*/arm64-v8a/*.so"); do
+          test -n "$READELF"
+
+          FAILED=0
+          for so in $(find /tmp/aar_check \( -path "*/arm64-v8a/*.so" -o -path "*/x86_64/*.so" \)); do
             echo "=== $so ==="
             "$READELF" -l "$so" | grep -E "LOAD|Align" || true
+            if "$READELF" -l "$so" | awk '/LOAD/ {getline; if ($NF != "0x4000") exit 1}'; then
+              :
+            else
+              echo "ERROR: $so is not 16KB (0x4000) aligned!"
+              FAILED=1
+            fi
           done
+
+          if [ "$FAILED" -ne 0 ]; then
+            exit 1
+          fi
 
       - uses: actions/upload-artifact@v4
         with:
