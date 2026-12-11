@@ -1,4 +1,4 @@
-name: Build Android AAR 16kb
+name: Build Android AAR
 
 on:
   workflow_dispatch:
@@ -18,9 +18,9 @@ jobs:
 
       - uses: android-actions/setup-android@v4
         with:
-          packages: "platform-tools;ndk;29.0.14206865"
+          packages: "platform-tools"
 
-      - name: Patch NDK version & 16KB linker flags
+      - name: Patch 16KB linker flags
         working-directory: examples/whisper.android
         run: |
           python3 - <<'EOF'
@@ -29,11 +29,6 @@ jobs:
 
           gradle_file = Path("lib/build.gradle")
           text = gradle_file.read_text()
-
-          if 'ndkVersion' in text:
-              text = re.sub(r'ndkVersion\s+["\'][^"\']+["\']', 'ndkVersion "29.0.14206865"', text)
-          else:
-              text = text.replace('android {', 'android {\n    ndkVersion "29.0.14206865"', 1)
 
           flag_arg = 'arguments "-DCMAKE_SHARED_LINKER_FLAGS=-Wl,-z,max-page-size=16384"'
           if flag_arg not in text:
