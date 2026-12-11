@@ -129,4 +129,77 @@ jobs:
                   continue
               if data[4] != 2:  # ELFCLASS64
                   continue
-              e_phoff = struct.unpack
+              e_phoff = struct.unpack_from("<Q", data, 32)[0]
+              e_phentsize = struct.unpack_from("<H", data, 54)[0]
+              e_phnum = struct.unpack_from("<H", data, 56)[0]
+              found_stack = False
+              for i in range(e_phnum):
+                  off = e_phoff + i * e_phentsize
+                  if off + 8 > len(data):
+                      break
+                  p_type, p_flags = struct.unpack_from("<II", data, off)
+                  if p_type == PT_GNU_STACK:
+                      found_stack = True
+                      new_flags = p_flags & ~PF_X
+                      print(f"{so_path}: GNU_STACK flags 0x{p_flags:x} -> 0x{new_flags:x}")
+                      struct.pack_into("<I", data, off + 4, new_flags)
+              if not found_stack:
+                  print(f"{so_path}: no PT_GNU_STACK header")
+              so_path.write_bytes(data)
+          EOF
+
+          rm -f "$AAR"
+          (cd /tmp/aar_fix && zip -qr "$(pwd)/../fixed.aar" .)
+          mv /tmp/aar_fix/../fixed.aar "$AAR"
+
+      - name: Verify 16KB alignment and non-executable stack on all 64-bit .so files
+        working-directory: examples/whisper.android
+        run: |
+          rm -rf /tmp/aar_check && mkdir -p /tmp/aar_check
+          unzip -q lib/build/outputs/aar/*.aar -d /tmp/aar_check
+          READELF=$(find /usr/local/lib/android/sdk/ndk -name "llvm-readelf" 2>/dev/null | sort -V | tail -n 1)
+          test -n "$READELF"
+
+          FAILED=0
+          for so in $(find /tmp/aar_check \( -path "*/arm64-v8a/*.so" -o -path "*/x86_64/*.so" \)); do
+            echo "=== $so ==="
+            "$READELF" -l "$so" | grep -E "LOAD|GNU_STACK" || true
+
+            if ! "$READELF" -l "$so" | awk '
+              /LOAD/ {
+                if (match($0, /0x[0-9a-fA-F]+[[:space:]]*$/)) {
+                  val = substr($0, RSTART, RLENGTH)
+                  gsub(/[[:space:]]+/, "", val)
+                  if (strtonum(val) < 16384) bad = 1
+                }
+              }
+              END { exit bad }
+            '; then
+              echo "ERROR: $so is not 16KB aligned"
+              FAILED=1
+            fi
+
+            if "$READELF" -l "$so" | awk '/GNU_STACK/ && ($6 ~ /E/ || $7 ~ /E/)'; then
+              echo "ERROR: $so has an executable GNU_STACK segment"
+              FAILED=1
+            fi
+          done
+
+          if [ "$FAILED" -ne 0 ]; then
+            exit 1
+          fi
+
+      - name: Locate built AAR before upload
+        working-directory: examples/whisper.android
+        run: |
+          ls -lh lib/build/outputs/aar/
+          AAR_PATH=$(find "$(pwd)/lib/build/outputs/aar" -name "*.aar" | head -n 1)
+          test -n "$AAR_PATH"
+          echo "AAR_PATH=$AAR_PATH" >> "$GITHUB_ENV"
+
+      - name: Upload whisper-android-aar
+        uses: actions/upload-artifact@v4
+        with:
+          name: whisper-android-aar
+          path: ${{ env.AAR_PATH }}
+          if-no-files-found: error
