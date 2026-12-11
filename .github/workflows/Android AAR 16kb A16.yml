@@ -1,4 +1,4 @@
-name: Build 16KB Android AAR 16kb A16 and older fix
+name: Build 16KB Android AAR fix for a16
 
 on:
   workflow_dispatch:
@@ -83,7 +83,7 @@ jobs:
         working-directory: examples/whisper.android
         run: chmod +x gradlew && ./gradlew :lib:clean :lib:assembleRelease
 
-      - name: Replace libomp.so (arm64-v8a & x86_64) with matching NDK copy
+      - name: Fix libomp.so and strip executable stack (GNU_STACK) from all .so files
         working-directory: examples/whisper.android
         run: |
           AAR=$(find lib/build/outputs/aar -name "*.aar" | head -n 1)
@@ -109,6 +109,31 @@ jobs:
               cp -f "$NEW_OMP_X86_64" "$omp"
             done
           fi
+
+          # Clear PF_X (0x1) on PT_GNU_STACK (0x6474e551) for all 64-bit ELF .so files
+          python3 - <<'EOF'
+          import struct
+          from pathlib import Path
+
+          PT_GNU_STACK = 0x6474e551
+          PF_X = 0x1
+
+          for so_path in Path("/tmp/aar_fix").rglob("*.so"):
+              data = bytearray(so_path.read_bytes())
+              if len(data) < 64 or data[:4] != b"\x7fELF":
+                  continue
+              if data[4] != 2:  # 2 = ELFCLASS64
+                  continue
+              e_phoff, e_phentsize, e_phnum = struct.unpack_from("<QHH", data, 32)
+              for i in range(e_phnum):
+                  off = e_phoff + i * e_phentsize
+                  if off + 56 > len(data):
+                      break
+                  p_type, p_flags = struct.unpack_from("<II", data, off)
+                  if p_type == PT_GNU_STACK and (p_flags & PF_X):
+                      struct.pack_into("<I", data, off + 4, p_flags & ~PF_X)
+              so_path.write_bytes(data)
+          EOF
 
           rm -f "$AAR"
           (cd /tmp/aar_fix && zip -qr "$(pwd)/../fixed.aar" .)
@@ -137,21 +162,4 @@ jobs:
               }
               END { exit bad }
             '; then
-              echo "ERROR: $so is not 16KB (0x4000) aligned!"
-              FAILED=1
-            fi
-
-            if "$READELF" -l "$so" | awk '/GNU_STACK/ && /E/'; then
-              echo "ERROR: $so has an executable GNU_STACK segment!"
-              FAILED=1
-            fi
-          done
-
-          if [ "$FAILED" -ne 0 ]; then
-            exit 1
-          fi
-
-      - uses: actions/upload-artifact@v4
-        with:
-          name: whisper-android-aar
-          path: examples/whisper.android/lib/build/outputs/aar/*.aar
+              echo "ERROR: $so is not 16KB (0
