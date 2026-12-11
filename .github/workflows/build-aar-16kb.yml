@@ -1,4 +1,4 @@
-name: Build Android AAR
+name: Build Android AAR 16kb
 
 on:
   workflow_dispatch:
@@ -20,23 +20,39 @@ jobs:
         with:
           packages: "platform-tools"
 
-      - name: Force 16KB alignment in CMakeLists.txt
+      - name: Force 16KB ELF alignment in CMake
         working-directory: examples/whisper.android
         run: |
           python3 - <<'EOF'
           from pathlib import Path
 
-          root = Path(".")
-          for cmake in root.rglob("CMakeLists.txt"):
-              content = cmake.read_text(errors="ignore")
-              if "project(" in content.lower() and "max-page-size=16384" not in content:
-                  snippet = '\nset(CMAKE_SHARED_LINKER_FLAGS "${CMAKE_SHARED_LINKER_FLAGS} -Wl,-z,max-page-size=16384 -Wl,-z,common-page-size=16384")\n'
-                  cmake.write_text(content + snippet)
+          flag_block = """
+          set(CMAKE_SHARED_LINKER_FLAGS "${CMAKE_SHARED_LINKER_FLAGS} -Wl,-z,max-page-size=16384")
+          set(CMAKE_MODULE_LINKER_FLAGS "${CMAKE_MODULE_LINKER_FLAGS} -Wl,-z,max-page-size=16384")
+          add_link_options("-Wl,-z,max-page-size=16384")
+          """
+
+          for cmake in Path(".").rglob("CMakeLists.txt"):
+              text = cmake.read_text(errors="ignore")
+              if "max-page-size=16384" not in text:
+                  cmake.write_text(text + "\n" + flag_block + "\n")
           EOF
 
       - name: Build AAR
         working-directory: examples/whisper.android
         run: chmod +x gradlew && ./gradlew :lib:clean :lib:assembleRelease
+
+      - name: Check .so alignment inside AAR
+        working-directory: examples/whisper.android
+        run: |
+          rm -rf /tmp/aar_check && mkdir -p /tmp/aar_check
+          unzip -o lib/build/outputs/aar/*.aar -d /tmp/aar_check
+          READELF=$(find /usr/local/lib/android/sdk/ndk -name "llvm-readelf" 2>/dev/null | head -n 1)
+          echo "Using readelf: $READELF"
+          for so in $(find /tmp/aar_check -path "*/arm64-v8a/*.so"); do
+            echo "=== $so ==="
+            "$READELF" -l "$so" | grep -E "LOAD|Align" || true
+          done
 
       - uses: actions/upload-artifact@v4
         with:
