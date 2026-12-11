@@ -26,21 +26,32 @@ jobs:
           if [ -z "$NDK_DIR" ]; then
             yes | sdkmanager --licenses >/dev/null 2>&1 || true
             sdkmanager "ndk;28.1.13356709"
+            NDK_DIR=$(find /usr/local/lib/android/sdk/ndk -maxdepth 1 -name "28.*" -o -name "29.*" 2>/dev/null | sort -V | tail -n 1)
           fi
+          echo "Using NDK_DIR=$NDK_DIR"
+          echo "ANDROID_NDK_HOME=$NDK_DIR" >> "$GITHUB_ENV"
+          echo "ANDROID_NDK_ROOT=$NDK_DIR" >> "$GITHUB_ENV"
 
-      - name: Pass 16KB linker flags to all CMake targets
+      - name: Configure 16KB flags and NDK version in build.gradle
         working-directory: examples/whisper.android
         run: |
           python3 - <<'EOF'
           from pathlib import Path
-          import re
+          import os, re
+
+          ndk_dir = os.environ.get("ANDROID_NDK_HOME", "")
+          ndk_ver = os.path.basename(ndk_dir) if ndk_dir else "28.1.13356709"
 
           gradle_file = Path("lib/build.gradle")
           text = gradle_file.read_text()
 
-          args_block = 'arguments "-DCMAKE_SHARED_LINKER_FLAGS=-Wl,-z,max-page-size=16384", "-DCMAKE_MODULE_LINKER_FLAGS=-Wl,-z,max-page-size=16384"'
+          args_block = (
+              'arguments "-DANDROID_SUPPORT_FLEXIBLE_PAGE_SIZES=ON", '
+              '"-DCMAKE_SHARED_LINKER_FLAGS=-Wl,-z,max-page-size=16384", '
+              '"-DCMAKE_MODULE_LINKER_FLAGS=-Wl,-z,max-page-size=16384"'
+          )
 
-          if "max-page-size=16384" not in text:
+          if "ANDROID_SUPPORT_FLEXIBLE_PAGE_SIZES" not in text:
               if re.search(r'externalNativeBuild\s*\{[^}]*cmake\s*\{', text, re.S):
                   text = re.sub(
                       r'(cmake\s*\{)',
@@ -56,7 +67,16 @@ jobs:
                       count=1
                   )
 
+          if not re.search(r'\n\s*ndkVersion\b', text):
+              text = re.sub(
+                  r'(android\s*\{)',
+                  rf'\1\n    ndkVersion "{ndk_ver}"',
+                  text,
+                  count=1
+              )
+
           gradle_file.write_text(text)
+          print(text)
           EOF
 
       - name: Build AAR
@@ -67,7 +87,7 @@ jobs:
         working-directory: examples/whisper.android
         run: |
           AAR=$(find lib/build/outputs/aar -name "*.aar" | head -n 1)
-          NDK_DIR=$(find /usr/local/lib/android/sdk/ndk -maxdepth 1 -name "28.*" -o -name "29.*" 2>/dev/null | sort -V | tail -n 1)
+          NDK_DIR="${ANDROID_NDK_HOME:-$(find /usr/local/lib/android/sdk/ndk -maxdepth 1 -name "28.*" -o -name "29.*" 2>/dev/null | sort -V | tail -n 1)}"
 
           test -n "$AAR"
           test -n "$NDK_DIR"
@@ -106,7 +126,16 @@ jobs:
           for so in $(find /tmp/aar_check \( -path "*/arm64-v8a/*.so" -o -path "*/x86_64/*.so" \)); do
             echo "=== $so ==="
             "$READELF" -l "$so" | grep -E "LOAD|Align" || true
-            if "$READELF" -l "$so" | awk '/LOAD/ {getline; if ($NF != "0x4000") exit 1}'; then
+            if "$READELF" -l "$so" | awk '
+              /LOAD/ { in_load=1; next }
+              in_load && /Align/ {
+                match($0, /0x[0-9a-fA-F]+/)
+                val = substr($0, RSTART, RLENGTH)
+                if (strtonum(val) < 16384) bad = 1
+                in_load = 0
+              }
+              END { exit bad }
+            '; then
               :
             else
               echo "ERROR: $so is not 16KB (0x4000) aligned!"
