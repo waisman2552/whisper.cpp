@@ -88,6 +88,7 @@ jobs:
         run: |
           AAR=$(find lib/build/outputs/aar -name "*.aar" | head -n 1)
           NDK_DIR="${ANDROID_NDK_HOME:-$(find /usr/local/lib/android/sdk/ndk -maxdepth 1 -name "28.*" -o -name "29.*" 2>/dev/null | sort -V | tail -n 1)}"
+          READELF=$(find /usr/local/lib/android/sdk/ndk -name "llvm-readelf" 2>/dev/null | sort -V | tail -n 1)
 
           test -n "$AAR"
           test -n "$NDK_DIR"
@@ -112,8 +113,9 @@ jobs:
             done
           fi
 
-          if command -v patchelf >/dev/null 2>&1; then
-            find /tmp/aar_fix -name "*.so" -exec patchelf --clear-execstack {} + || true
+          if [ -n "$READELF" ]; then
+            echo "--- Before GNU_STACK patch ---"
+            find /tmp/aar_fix -name "libggml-base.so" -exec "$READELF" -l {} + | grep -E "File:|GNU_STACK" || true
           fi
 
           python3 - <<'EOF'
@@ -132,21 +134,22 @@ jobs:
               e_phoff = struct.unpack_from("<Q", data, 32)[0]
               e_phentsize = struct.unpack_from("<H", data, 54)[0]
               e_phnum = struct.unpack_from("<H", data, 56)[0]
-              found_stack = False
               for i in range(e_phnum):
                   off = e_phoff + i * e_phentsize
                   if off + 8 > len(data):
                       break
                   p_type, p_flags = struct.unpack_from("<II", data, off)
-                  if p_type == PT_GNU_STACK:
-                      found_stack = True
+                  if p_type == PT_GNU_STACK and (p_flags & PF_X):
                       new_flags = p_flags & ~PF_X
                       print(f"{so_path}: GNU_STACK flags 0x{p_flags:x} -> 0x{new_flags:x}")
                       struct.pack_into("<I", data, off + 4, new_flags)
-              if not found_stack:
-                  print(f"{so_path}: no PT_GNU_STACK header")
               so_path.write_bytes(data)
           EOF
+
+          if [ -n "$READELF" ]; then
+            echo "--- After GNU_STACK patch ---"
+            find /tmp/aar_fix -name "libggml-base.so" -exec "$READELF" -l {} + | grep -E "File:|GNU_STACK" || true
+          fi
 
           rm -f "$AAR"
           (cd /tmp/aar_fix && zip -qr "$(pwd)/../fixed.aar" .)
@@ -179,7 +182,7 @@ jobs:
               FAILED=1
             fi
 
-            if "$READELF" -l "$so" | awk '/GNU_STACK/ && ($6 ~ /E/ || $7 ~ /E/)'; then
+            if "$READELF" -l "$so" | awk '/GNU_STACK/ && $(NF-1) ~ /E/'; then
               echo "ERROR: $so has an executable GNU_STACK segment"
               FAILED=1
             fi
