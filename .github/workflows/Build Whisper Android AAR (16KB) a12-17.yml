@@ -1,0 +1,173 @@
+
+name: Build Whisper Android AAR (16KB) a12-17
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - ".github/workflows/build-whisper-android.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build 16KB-compatible AAR
+    runs-on: ubuntu-24.04
+
+    steps:
+      - name: Checkout official whisper.cpp
+        uses: actions/checkout@v4
+        with:
+          repository: ggml-org/whisper.cpp
+          ref: master
+          submodules: recursive
+          fetch-depth: 1
+
+      - name: Set up Java
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Install Android NDK r28c
+        shell: bash
+        run: |
+          set -euo pipefail
+          sdkmanager "ndk;28.2.13676358"
+          echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/28.2.13676358" >> "$GITHUB_ENV"
+
+      - name: Configure official Android example
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          cd examples/whisper.android
+
+          # Upgrade Android Gradle Plugin.
+          sed -i 's/8\.1\.1/8.7.3/g' build.gradle
+
+          # Use a compatible Gradle version.
+          sed -i 's#distributionUrl=.*#distributionUrl=https\\://services.gradle.org/distributions/gradle-8.9-bin.zip#' \
+            gradle/wrapper/gradle-wrapper.properties
+
+          cd lib
+
+          # Android 12 minimum, NDK r28c.
+          sed -i 's/compileSdk 34/compileSdk 35/' build.gradle
+          sed -i 's/minSdk 26/minSdk 31/' build.gradle
+          sed -i 's/ndkVersion "25.2.9519653"/ndkVersion "28.2.13676358"/' build.gradle
+
+          # Explicitly request 16KB ELF alignment.
+          python3 - <<'PY'
+          from pathlib import Path
+
+          p = Path("src/main/jni/whisper/CMakeLists.txt")
+          s = p.read_text()
+
+          marker = "    if (GGML_HOME)\n"
+          flags = """    target_link_options(${target_name} PRIVATE
+          "-Wl,-z,max-page-size=16384"
+          "-Wl,-z,common-page-size=16384"
+          )
+
+          """
+
+          if marker not in s:
+              raise SystemExit("Could not find CMake insertion point")
+
+          if "max-page-size=16384" not in s:
+              s = s.replace(marker, flags + marker, 1)
+
+          p.write_text(s)
+          PY
+
+      - name: Build release AAR
+        working-directory: examples/whisper.android
+        shell: bash
+        run: |
+          set -euo pipefail
+          chmod +x gradlew
+          ./gradlew --no-daemon clean :lib:assembleRelease
+
+      - name: Verify AAR contents and ELF alignment
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          AAR=$(find examples/whisper.android/lib/build/outputs/aar \
+            -name "*.aar" -type f | head -n 1)
+
+          if [ -z "$AAR" ]; then
+            echo "AAR was not generated"
+            exit 1
+          fi
+
+          mkdir -p aar-check
+          unzip -q "$AAR" -d aar-check
+
+          SO_COUNT=$(find aar-check/jni -name "*.so" | wc -l)
+
+          if [ "$SO_COUNT" -eq 0 ]; then
+            echo "No native libraries found in AAR"
+            exit 1
+          fi
+
+          echo "Found $SO_COUNT native libraries"
+
+          export LLVM_READelf="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-readelf"
+
+          python3 - <<'PY'
+          import os
+          import pathlib
+          import re
+          import subprocess
+          import sys
+
+          readelf = os.environ["LLVM_READelf"]
+          libraries = list(pathlib.Path("aar-check/jni").rglob("*.so"))
+
+          failed = False
+
+          for lib in libraries:
+              result = subprocess.run(
+                  [readelf, "-lW", str(lib)],
+                  capture_output=True, text=True, check=True
+              )
+
+              alignments = [
+                  int(m.group(1), 16)
+                  for line in result.stdout.splitlines()
+                  if (m := re.match(
+                      r"\s*LOAD\s+.*\s+0x([0-9a-fA-F]+)\s*$", line
+                  ))
+              ]
+
+              if not alignments or any(a < 16384 for a in alignments):
+                  print(f"FAIL: {lib}: {alignments}")
+                  failed = True
+              else:
+                  print(f"PASS: {lib}: {alignments}")
+
+          if failed:
+              sys.exit("16KB ELF alignment verification failed")
+
+          print("All native libraries passed 16KB ELF alignment.")
+          PY
+
+          echo "AAR=$AAR" >> "$GITHUB_ENV"
+
+      - name: Upload AAR
+        uses: actions/upload-artifact@v4
+        with:
+          name: whisper-android-16kb-aar
+          path: ${{ env.AAR }}
+          if-no-files-found: error
+          retention-days: 30
