@@ -28,6 +28,7 @@ jobs:
             sdkmanager "ndk;28.1.13356709"
             NDK_DIR=$(find /usr/local/lib/android/sdk/ndk -maxdepth 1 -name "28.*" -o -name "29.*" 2>/dev/null | sort -V | tail -n 1)
           fi
+          test -n "$NDK_DIR"
           echo "Using NDK_DIR=$NDK_DIR"
           echo "ANDROID_NDK_HOME=$NDK_DIR" >> "$GITHUB_ENV"
           echo "ANDROID_NDK_ROOT=$NDK_DIR" >> "$GITHUB_ENV"
@@ -46,8 +47,12 @@ jobs:
           text = gradle_file.read_text()
 
           linker_flags = "-Wl,-z,max-page-size=16384 -Wl,-z,noexecstack"
+          asm_flags = "-Wa,--noexecstack"
           args_block = (
               'arguments "-DANDROID_SUPPORT_FLEXIBLE_PAGE_SIZES=ON", '
+              f'"-DCMAKE_ASM_FLAGS={asm_flags}", '
+              f'"-DCMAKE_C_FLAGS={asm_flags}", '
+              f'"-DCMAKE_CXX_FLAGS={asm_flags}", '
               f'"-DCMAKE_SHARED_LINKER_FLAGS={linker_flags}", '
               f'"-DCMAKE_MODULE_LINKER_FLAGS={linker_flags}"'
           )
@@ -98,7 +103,7 @@ jobs:
           echo "NEW_OMP_ARM64: ${NEW_OMP_ARM64:-none}"
           echo "NEW_OMP_X86_64: ${NEW_OMP_X86_64:-none}"
 
-          rm -rf /tmp/aar_fix && mkdir -p /tmp/aar_fix
+          rm -rf /tmp/aar_fix /tmp/fixed.aar && mkdir -p /tmp/aar_fix
           unzip -q "$AAR" -d /tmp/aar_fix
 
           if [ -n "$NEW_OMP_ARM64" ] && [ -f "$NEW_OMP_ARM64" ]; then
@@ -115,7 +120,7 @@ jobs:
 
           if [ -n "$READELF" ]; then
             echo "--- Before GNU_STACK patch ---"
-            find /tmp/aar_fix -name "libggml-base.so" -exec "$READELF" -l {} + | grep -E "File:|GNU_STACK" || true
+            find /tmp/aar_fix -name "*.so" -exec "$READELF" -l {} + | awk '/File:|GNU_STACK/' || true
           fi
 
           python3 - <<'EOF'
@@ -124,6 +129,7 @@ jobs:
 
           PT_GNU_STACK = 0x6474e551
           PF_X = 0x1
+          patched_count = 0
 
           for so_path in sorted(Path("/tmp/aar_fix").rglob("*.so")):
               data = bytearray(so_path.read_bytes())
@@ -131,9 +137,12 @@ jobs:
                   continue
               if data[4] != 2:  # ELFCLASS64
                   continue
+
               e_phoff = struct.unpack_from("<Q", data, 32)[0]
               e_phentsize = struct.unpack_from("<H", data, 54)[0]
               e_phnum = struct.unpack_from("<H", data, 56)[0]
+
+              changed = False
               for i in range(e_phnum):
                   off = e_phoff + i * e_phentsize
                   if off + 8 > len(data):
@@ -143,17 +152,22 @@ jobs:
                       new_flags = p_flags & ~PF_X
                       print(f"{so_path}: GNU_STACK flags 0x{p_flags:x} -> 0x{new_flags:x}")
                       struct.pack_into("<I", data, off + 4, new_flags)
-              so_path.write_bytes(data)
+                      changed = True
+
+              if changed:
+                  so_path.write_bytes(data)
+                  patched_count += 1
+
+          print(f"Total ELF64 libraries patched: {patched_count}")
           EOF
 
           if [ -n "$READELF" ]; then
             echo "--- After GNU_STACK patch ---"
-            find /tmp/aar_fix -name "libggml-base.so" -exec "$READELF" -l {} + | grep -E "File:|GNU_STACK" || true
+            find /tmp/aar_fix -name "*.so" -exec "$READELF" -l {} + | awk '/File:|GNU_STACK/' || true
           fi
 
-          rm -f "$AAR"
-          (cd /tmp/aar_fix && zip -qr "$(pwd)/../fixed.aar" .)
-          mv /tmp/aar_fix/../fixed.aar "$AAR"
+          (cd /tmp/aar_fix && zip -qr /tmp/fixed.aar .)
+          mv /tmp/fixed.aar "$AAR"
 
       - name: Verify 16KB alignment and non-executable stack on all 64-bit .so files
         working-directory: examples/whisper.android
@@ -164,7 +178,7 @@ jobs:
           test -n "$READELF"
 
           FAILED=0
-          for so in $(find /tmp/aar_check \( -path "*/arm64-v8a/*.so" -o -path "*/x86_64/*.so" \)); do
+          for so in $(find /tmp/aar_check \( -path "*/arm64-v8a/*.so" -o -path "*/x86_64/*.so" \) | sort); do
             echo "=== $so ==="
             "$READELF" -l "$so" | grep -E "LOAD|GNU_STACK" || true
 
