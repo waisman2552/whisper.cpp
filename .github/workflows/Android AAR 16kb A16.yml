@@ -1,4 +1,4 @@
-name: Build 16KB Android AAR fix for a16
+name: Build 16KB Android AAR a16 fix
 
 on:
   workflow_dispatch:
@@ -110,7 +110,6 @@ jobs:
             done
           fi
 
-          # Clear PF_X (0x1) on PT_GNU_STACK (0x6474e551) for all 64-bit ELF .so files
           python3 - <<'EOF'
           import struct
           from pathlib import Path
@@ -122,7 +121,7 @@ jobs:
               data = bytearray(so_path.read_bytes())
               if len(data) < 64 or data[:4] != b"\x7fELF":
                   continue
-              if data[4] != 2:  # 2 = ELFCLASS64
+              if data[4] != 2:
                   continue
               e_phoff, e_phentsize, e_phnum = struct.unpack_from("<QHH", data, 32)
               for i in range(e_phnum):
@@ -150,16 +149,33 @@ jobs:
           FAILED=0
           for so in $(find /tmp/aar_check \( -path "*/arm64-v8a/*.so" -o -path "*/x86_64/*.so" \)); do
             echo "=== $so ==="
-            "$READELF" -l "$so" | grep -E "LOAD|GNU_STACK|Align" || true
+            "$READELF" -l "$so" | grep -E "LOAD|GNU_STACK" || true
 
             if ! "$READELF" -l "$so" | awk '
-              /LOAD/ { in_load=1; next }
-              in_load && /Align/ {
-                match($0, /0x[0-9a-fA-F]+/)
-                val = substr($0, RSTART, RLENGTH)
-                if (strtonum(val) < 16384) bad = 1
-                in_load = 0
+              /LOAD/ {
+                if (match($0, /0x[0-9a-fA-F]+[[:space:]]*$/)) {
+                  val = substr($0, RSTART, RLENGTH)
+                  gsub(/[[:space:]]+/, "", val)
+                  if (strtonum(val) < 16384) bad = 1
+                }
               }
               END { exit bad }
             '; then
-              echo "ERROR: $so is not 16KB (0
+              echo "ERROR: $so is not 16KB aligned"
+              FAILED=1
+            fi
+
+            if "$READELF" -l "$so" | awk '/GNU_STACK/ && /E/'; then
+              echo "ERROR: $so has an executable GNU_STACK segment"
+              FAILED=1
+            fi
+          done
+
+          if [ "$FAILED" -ne 0 ]; then
+            exit 1
+          fi
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: whisper-android-aar
+          path: examples/whisper.android/lib/build/outputs/aar/*.aar
