@@ -1,4 +1,4 @@
-name: Build 16KB Android AAR
+name: Build 16KB Android AAR a16 fix
 
 on:
   workflow_dispatch:
@@ -92,21 +92,23 @@ jobs:
           test -n "$AAR"
           test -n "$NDK_DIR"
 
-          NEW_OMP_ARM64=$(find "$NDK_DIR" -path "*/aarch64/libomp.so" | head -n 1)
-          NEW_OMP_X86_64=$(find "$NDK_DIR" -path "*/x86_64/libomp.so" | head -n 1)
+          NEW_OMP_ARM64=$(find "$NDK_DIR/toolchains/llvm/prebuilt" -path "*/aarch64/libomp.so" 2>/dev/null | sort -V | tail -n 1)
+          NEW_OMP_X86_64=$(find "$NDK_DIR/toolchains/llvm/prebuilt" -path "*/x86_64/libomp.so" 2>/dev/null | sort -V | tail -n 1)
+          echo "NEW_OMP_ARM64: ${NEW_OMP_ARM64:-none}"
+          echo "NEW_OMP_X86_64: ${NEW_OMP_X86_64:-none}"
 
           rm -rf /tmp/aar_fix && mkdir -p /tmp/aar_fix
           unzip -q "$AAR" -d /tmp/aar_fix
 
-          if [ -n "$NEW_OMP_ARM64" ]; then
+          if [ -n "$NEW_OMP_ARM64" ] && [ -f "$NEW_OMP_ARM64" ]; then
             for omp in $(find /tmp/aar_fix -path "*/arm64-v8a/libomp.so"); do
-              cp -f "$NEW_OMP_ARM64" "$omp"
+              [ -f "$omp" ] && cp -f "$NEW_OMP_ARM64" "$omp"
             done
           fi
 
-          if [ -n "$NEW_OMP_X86_64" ]; then
+          if [ -n "$NEW_OMP_X86_64" ] && [ -f "$NEW_OMP_X86_64" ]; then
             for omp in $(find /tmp/aar_fix -path "*/x86_64/libomp.so"); do
-              cp -f "$NEW_OMP_X86_4" "$omp"
+              [ -f "$omp" ] && cp -f "$NEW_OMP_X86_64" "$omp"
             done
           fi
 
@@ -121,7 +123,7 @@ jobs:
               data = bytearray(so_path.read_bytes())
               if len(data) < 64 or data[:4] != b"\x7fELF":
                   continue
-              if data[4] != 2:
+              if data[4] != 2:  # ELFCLASS64
                   continue
               e_phoff = struct.unpack_from("<Q", data, 32)[0]
               e_phentsize = struct.unpack_from("<H", data, 54)[0]
