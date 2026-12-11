@@ -1,4 +1,98 @@
-- name: Fix libomp.so and strip executable stack (GNU_STACK) from all .so files
+name: Build 16KB Android AAR
+
+on:
+  push:
+    branches: ["**"]
+  pull_request:
+    branches: ["**"]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          submodules: recursive
+
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - uses: android-actions/setup-android@v4
+        with:
+          packages: "platform-tools"
+
+      - name: Ensure NDK 28+ is installed for 16KB libraries
+        run: |
+          NDK_DIR=$(find /usr/local/lib/android/sdk/ndk -maxdepth 1 -name "28.*" -o -name "29.*" 2>/dev/null | sort -V | tail -n 1)
+          if [ -z "$NDK_DIR" ]; then
+            yes | sdkmanager --licenses >/dev/null 2>&1 || true
+            sdkmanager "ndk;28.1.13356709"
+            NDK_DIR=$(find /usr/local/lib/android/sdk/ndk -maxdepth 1 -name "28.*" -o -name "29.*" 2>/dev/null | sort -V | tail -n 1)
+          fi
+          test -n "$NDK_DIR"
+          echo "Using NDK_DIR=$NDK_DIR"
+          echo "ANDROID_NDK_HOME=$NDK_DIR" >> "$GITHUB_ENV"
+          echo "ANDROID_NDK_ROOT=$NDK_DIR" >> "$GITHUB_ENV"
+
+      - name: Configure 16KB and noexecstack flags in build.gradle
+        working-directory: examples/whisper.android
+        run: |
+          python3 - <<'EOF'
+          from pathlib import Path
+          import os, re
+
+          ndk_dir = os.environ.get("ANDROID_NDK_HOME", "")
+          ndk_ver = os.path.basename(ndk_dir) if ndk_dir else "28.1.13356709"
+
+          gradle_file = Path("lib/build.gradle")
+          text = gradle_file.read_text()
+
+          linker_flags = "-Wl,-z,max-page-size=16384 -Wl,-z,noexecstack"
+          asm_flags = "-Wa,--noexecstack"
+          args_block = (
+              'arguments "-DANDROID_SUPPORT_FLEXIBLE_PAGE_SIZES=ON", '
+              f'"-DCMAKE_ASM_FLAGS={asm_flags}", '
+              f'"-DCMAKE_C_FLAGS={asm_flags}", '
+              f'"-DCMAKE_CXX_FLAGS={asm_flags}", '
+              f'"-DCMAKE_SHARED_LINKER_FLAGS={linker_flags}", '
+              f'"-DCMAKE_MODULE_LINKER_FLAGS={linker_flags}"'
+          )
+
+          if "noexecstack" not in text:
+              if re.search(r'externalNativeBuild\s*\{[^}]*cmake\s*\{', text, re.S):
+                  text = re.sub(
+                      r'(cmake\s*\{)',
+                      r'\1\n                ' + args_block,
+                      text,
+                      count=1
+                  )
+              else:
+                  text = re.sub(
+                      r'(defaultConfig\s*\{)',
+                      r'\1\n        externalNativeBuild {\n            cmake {\n                ' + args_block + r'\n            }\n        }',
+                      text,
+                      count=1
+                  )
+
+          if not re.search(r'\n\s*ndkVersion\b', text):
+              text = re.sub(
+                  r'(android\s*\{)',
+                  rf'\1\n    ndkVersion "{ndk_ver}"',
+                  text,
+                  count=1
+              )
+
+          gradle_file.write_text(text)
+          EOF
+
+      - name: Build AAR
+        working-directory: examples/whisper.android
+        run: chmod +x gradlew && ./gradlew :lib:clean :lib:assembleRelease
+
+      - name: Fix libomp.so and strip executable stack (GNU_STACK) from all .so files
         working-directory: examples/whisper.android
         run: |
           AAR=$(find lib/build/outputs/aar -name "*.aar" | sort | head -n 1)
@@ -27,8 +121,8 @@
             done
           fi
 
-          echo "--- Before GNU_STACK patch (libwhisper.so) ---"
-          find /tmp/aar_fix -name "libwhisper.so" -exec "$READELF" -l {} + | grep -E "File:|GNU_STACK" || true
+          echo "--- Before GNU_STACK patch ---"
+          find /tmp/aar_fix -name "*.so" -exec "$READELF" -l {} + | awk '/File:|GNU_STACK/' || true
 
           python3 - <<'EOF'
           import struct
@@ -62,8 +156,8 @@
                   so_path.write_bytes(data)
           EOF
 
-          echo "--- After GNU_STACK patch (libwhisper.so) ---"
-          find /tmp/aar_fix -name "libwhisper.so" -exec "$READELF" -l {} + | grep -E "File:|GNU_STACK" || true
+          echo "--- After GNU_STACK patch ---"
+          find /tmp/aar_fix -name "*.so" -exec "$READELF" -l {} + | awk '/File:|GNU_STACK/' || true
 
           (cd /tmp/aar_fix && zip -qr /tmp/fixed.aar .)
           mv /tmp/fixed.aar "$AAR"
@@ -108,3 +202,18 @@
           if [ "$FAILED" -ne 0 ]; then
             exit 1
           fi
+
+      - name: Locate built AAR before upload
+        working-directory: examples/whisper.android
+        run: |
+          ls -lh lib/build/outputs/aar/
+          AAR_PATH=$(find "$(pwd)/lib/build/outputs/aar" -name "*.aar" | head -n 1)
+          test -n "$AAR_PATH"
+          echo "AAR_PATH=$AAR_PATH" >> "$GITHUB_ENV"
+
+      - name: Upload whisper-android-aar
+        uses: actions/upload-artifact@v4
+        with:
+          name: whisper-android-aar
+          path: ${{ env.AAR_PATH }}
+          if-no-files-found: error
