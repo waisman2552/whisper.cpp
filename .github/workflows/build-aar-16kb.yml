@@ -1,4 +1,4 @@
-name: Build Android AAR 16kb
+name: Build Android AAR
 
 on:
   workflow_dispatch:
@@ -20,35 +20,66 @@ jobs:
         with:
           packages: "platform-tools"
 
-      - name: Force 16KB ELF alignment in CMake
+      - name: Pass 16KB linker flags to all CMake targets
         working-directory: examples/whisper.android
         run: |
           python3 - <<'EOF'
           from pathlib import Path
+          import re
 
-          flag_block = """
-          set(CMAKE_SHARED_LINKER_FLAGS "${CMAKE_SHARED_LINKER_FLAGS} -Wl,-z,max-page-size=16384")
-          set(CMAKE_MODULE_LINKER_FLAGS "${CMAKE_MODULE_LINKER_FLAGS} -Wl,-z,max-page-size=16384")
-          add_link_options("-Wl,-z,max-page-size=16384")
-          """
+          gradle_file = Path("lib/build.gradle")
+          text = gradle_file.read_text()
 
-          for cmake in Path(".").rglob("CMakeLists.txt"):
-              text = cmake.read_text(errors="ignore")
-              if "max-page-size=16384" not in text:
-                  cmake.write_text(text + "\n" + flag_block + "\n")
+          args_block = '''arguments "-DCMAKE_SHARED_LINKER_FLAGS=-Wl,-z,max-page-size=16384", "-DCMAKE_MODULE_LINKER_FLAGS=-Wl,-z,max-page-size=16384"'''
+
+          if "max-page-size=16384" not in text:
+              if re.search(r'externalNativeBuild\s*\{[^}]*cmake\s*\{', text, re.S):
+                  text = re.sub(
+                      r'(cmake\s*\{)',
+                      r'\1\n                ' + args_block,
+                      text,
+                      count=1
+                  )
+              else:
+                  text = re.sub(
+                      r'(defaultConfig\s*\{)',
+                      r'\1\n        externalNativeBuild {\n            cmake {\n                ' + args_block + r'\n            }\n        }',
+                      text,
+                      count=1
+                  )
+
+          gradle_file.write_text(text)
+          print(text)
           EOF
 
       - name: Build AAR
         working-directory: examples/whisper.android
         run: chmod +x gradlew && ./gradlew :lib:clean :lib:assembleRelease
 
+      - name: Replace libomp.so with 16KB NDK copy if available & repackage AAR
+        working-directory: examples/whisper.android
+        run: |
+          AAR=$(find lib/build/outputs/aar -name "*.aar" | head -n 1)
+          NEW_OMP=$(find /usr/local/lib/android/sdk/ndk -path "*/28.*" -path "*/aarch64/libomp.so" -o -path "*/29.*" -path "*/aarch64/libomp.so" 2>/dev/null | sort -V | tail -n 1)
+          echo "AAR: $AAR"
+          echo "NEW_OMP: $NEW_OMP"
+
+          if [ -n "$NEW_OMP" ] && [ -n "$AAR" ]; then
+            rm -rf /tmp/aar_fix && mkdir -p /tmp/aar_fix
+            unzip -q "$AAR" -d /tmp/aar_fix
+            for omp in $(find /tmp/aar_fix -path "*/arm64-v8a/libomp.so"); do
+              cp -f "$NEW_OMP" "$omp"
+            done
+            (cd /tmp/aar_fix && zip -qr "$(pwd)/../fixed.aar" .)
+            mv /tmp/aar_fix/../fixed.aar "$AAR"
+          fi
+
       - name: Check .so alignment inside AAR
         working-directory: examples/whisper.android
         run: |
           rm -rf /tmp/aar_check && mkdir -p /tmp/aar_check
-          unzip -o lib/build/outputs/aar/*.aar -d /tmp/aar_check
-          READELF=$(find /usr/local/lib/android/sdk/ndk -name "llvm-readelf" 2>/dev/null | head -n 1)
-          echo "Using readelf: $READELF"
+          unzip -q lib/build/outputs/aar/*.aar -d /tmp/aar_check
+          READELF=$(find /usr/local/lib/android/sdk/ndk -name "llvm-readelf" 2>/dev/null | sort -V | tail -n 1)
           for so in $(find /tmp/aar_check -path "*/arm64-v8a/*.so"); do
             echo "=== $so ==="
             "$READELF" -l "$so" | grep -E "LOAD|Align" || true
