@@ -1,4 +1,4 @@
-name: Build 16KB Android AAR
+name: Build 16KB Android AAR a16fix
 
 on:
   workflow_dispatch:
@@ -129,15 +129,4 @@ jobs:
                   continue
               if data[4] != 2:  # ELFCLASS64
                   continue
-              e_phoff = struct.unpack_from("<Q", data, 32)[0]
-              e_phentsize = struct.unpack_from("<H", data, 54)[0]
-              e_phnum = struct.unpack_from("<H", data, 56)[0]
-              found_stack = False
-              for i in range(e_phnum):
-                  off = e_phoff + i * e_phentsize
-                  if off + 8 > len(data):
-                      break
-                  p_type, p_flags = struct.unpack_from("<II", data, off)
-                  if p_type == PT_GNU_STACK:
-                      found_stack = True
-                      new_flags = p_
+              e_phoff = struct.unpack
